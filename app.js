@@ -36,11 +36,15 @@
     // Attendance view state
     attDate: getInitialDate(),
     attInstitute: 'KOL',
-    attSubtab: 'mark', // 'mark' | 'coverage' | 'calendar' | 'matrix'
+    attSubtab: 'mark', // 'mark' | 'summary' | 'coverage' | 'calendar' | 'matrix'
     attSessionId: null,
     attTwiceType: 'FN',
     attCalMonth: getInitialDate().slice(0, 7),
     attMatrixMonth: 'ALL',
+    attSumMonth: 'ALL', // 'ALL' | '2027-01' | '2027-02' | '2027-03' | 'CUSTOM'
+    attSumFrom: '2027-01-01',
+    attSumTo: '2027-03-31',
+    attSumStudentFilter: 'ALL', // 'ALL' | 'ABSENT' | 'LOW'
     attSearch: '',
     // PPT view state (Round 1 & Round 2 — Presented / Not Presented only)
     pptRoundTab: 'round1', // 'round1' | 'round2' | 'both'
@@ -1135,6 +1139,7 @@
     const subtabs = `
       <div class="subtabs">
         <button class="subtab ${ui.attSubtab === 'mark' ? 'active' : ''}" data-att-subtab="mark">Mark P / A</button>
+        <button class="subtab ${ui.attSubtab === 'summary' ? 'active' : ''}" data-att-subtab="summary">Daily Summary (FN &amp; AN)</button>
         <button class="subtab ${ui.attSubtab === 'coverage' ? 'active' : ''}" data-att-subtab="coverage">Jan Random Coverage</button>
         <button class="subtab ${ui.attSubtab === 'calendar' ? 'active' : ''}" data-att-subtab="calendar">Calendar History</button>
         <button class="subtab ${ui.attSubtab === 'matrix' ? 'active' : ''}" data-att-subtab="matrix">Attendance Matrix</button>
@@ -1143,6 +1148,7 @@
 
     let body = '';
     if (ui.attSubtab === 'mark') body = renderAttendanceMark(phase);
+    else if (ui.attSubtab === 'summary') body = renderAttendanceSummary();
     else if (ui.attSubtab === 'coverage') body = renderJanCoverage();
     else if (ui.attSubtab === 'calendar') body = renderAttendanceCalendar();
     else body = renderAttendanceMatrix();
@@ -1429,6 +1435,1307 @@
         `}
       </div>
     `;
+  }
+
+  /* ---------------- Daily FN & AN Summary Engine ---------------- */
+  function getDayNameShort(iso) {
+    if (!iso) return '';
+    const [y, m, d] = iso.split('-').map(Number);
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return days[new Date(y, m - 1, d).getDay()] || '';
+  }
+
+  function getNormalizedSumRange() {
+    let from = ui.attSumFrom || '2027-01-01';
+    let to = ui.attSumTo || '2027-03-31';
+    if (from > to) { const tmp = from; from = to; to = tmp; }
+    return { from, to };
+  }
+
+  function getSumPeriodLabel() {
+    if (ui.attSumMonth === 'ALL') return 'All Months (Jan–Mar 2027)';
+    if (PHASE_MAP[ui.attSumMonth]) return PHASE_MAP[ui.attSumMonth].monthLabel;
+    const { from, to } = getNormalizedSumRange();
+    return from === to ? fmtDate(from) : `${fmtDate(from)} to ${fmtDate(to)}`;
+  }
+
+  function sessionMatchesSumFilter(sess) {
+    if (ui.attSumMonth === 'ALL') return true;
+    if (ui.attSumMonth === 'CUSTOM') {
+      const { from, to } = getNormalizedSumRange();
+      return sess.date >= from && sess.date <= to;
+    }
+    return sess.date.startsWith(ui.attSumMonth);
+  }
+
+  function calcPct(p, total) {
+    return total > 0 ? Math.round((p / total) * 1000) / 10 : null;
+  }
+
+  function fmtPct(pct) {
+    return pct !== null && pct !== undefined ? `${Number(pct).toFixed(1)}%` : '—';
+  }
+
+  function buildFnAnInstituteSummary(inst) {
+    const students = state.students.filter((s) => s.institute === inst).sort((a, b) => a.roll.localeCompare(b.roll));
+    const rollSet = new Set(students.map((s) => s.roll));
+    const threshold = Number(state.settings.attendanceThreshold) || 75;
+
+    const allInPeriod = state.attendanceSessions.filter((s) => s.institute === inst && sessionMatchesSumFilter(s));
+    const randomChecksCount = allInPeriod.filter((s) => s.type === 'random').length;
+    const fnAnSessions = allInPeriod
+      .filter((s) => s.type === 'FN' || s.type === 'AN')
+      .sort((a, b) => (a.date + a.time + a.type).localeCompare(b.date + b.time + b.type));
+
+    // Group sessions by date
+    const byDate = {};
+    fnAnSessions.forEach((sess) => {
+      if (!byDate[sess.date]) byDate[sess.date] = { FN: [], AN: [] };
+      byDate[sess.date][sess.type].push(sess);
+    });
+
+    const dates = Object.keys(byDate).sort();
+
+    // Per-student accumulator
+    const stuMap = {};
+    students.forEach((s) => {
+      stuMap[s.roll] = {
+        roll: s.roll,
+        institute: inst,
+        fnP: 0, fnA: 0,
+        anP: 0, anA: 0,
+        absentByDate: {} // date -> Set('FN','AN')
+      };
+    });
+
+    let fnSessions = 0, fnP = 0, fnA = 0;
+    let anSessions = 0, anP = 0, anA = 0;
+    let bothSessionsDays = 0;
+
+    const buildSlot = (slotSessions, slotType, dateStr) => {
+      if (!slotSessions || slotSessions.length === 0) return null;
+      // Aggregate if more than one session of same type exists on the same date; latest status per roll wins
+      const rec = {};
+      const times = [];
+      const topics = [];
+      slotSessions.forEach((s) => {
+        if (s.time) times.push(s.time);
+        if (s.topic && !topics.includes(s.topic)) topics.push(s.topic);
+        Object.entries(s.records || {}).forEach(([r, v]) => {
+          if (rollSet.has(r)) rec[r] = v === 'P' ? 'P' : 'A';
+        });
+      });
+
+      const absentees = [];
+      let p = 0, a = 0;
+      Object.entries(rec).sort(([r1], [r2]) => r1.localeCompare(r2)).forEach(([roll, st]) => {
+        const acc = stuMap[roll];
+        if (st === 'P') {
+          p++;
+          if (slotType === 'FN') acc.fnP++; else acc.anP++;
+        } else {
+          a++;
+          absentees.push(roll);
+          if (slotType === 'FN') acc.fnA++; else acc.anA++;
+          if (!acc.absentByDate[dateStr]) acc.absentByDate[dateStr] = new Set();
+          acc.absentByDate[dateStr].add(slotType);
+        }
+      });
+
+      if (slotType === 'FN') { fnSessions += slotSessions.length; fnP += p; fnA += a; }
+      else { anSessions += slotSessions.length; anP += p; anA += a; }
+
+      const total = p + a;
+      const pct = calcPct(p, total);
+      let status = 'Conducted';
+      if (total > 0 && a === 0) status = 'Full (100%)';
+      else if (pct !== null && pct < 60) status = 'Critical';
+      else if (pct !== null && pct < threshold) status = 'Low';
+
+      return {
+        exists: true,
+        time: times[0] || (slotType === 'FN' ? '10:00' : '14:30'),
+        topic: topics.join('; '),
+        P: p,
+        A: a,
+        total,
+        pct,
+        absentees,
+        status
+      };
+    };
+
+    const dailyRows = dates.map((date) => {
+      const fn = buildSlot(byDate[date].FN, 'FN', date);
+      const an = buildSlot(byDate[date].AN, 'AN', date);
+      if (fn && an) bothSessionsDays++;
+
+      const fnAbsSet = new Set(fn ? fn.absentees : []);
+      const anAbsSet = new Set(an ? an.absentees : []);
+      const bothAbsent = [...fnAbsSet].filter((r) => anAbsSet.has(r)).sort();
+      const onlyFnAbsent = [...fnAbsSet].filter((r) => !anAbsSet.has(r)).sort();
+      const onlyAnAbsent = [...anAbsSet].filter((r) => !fnAbsSet.has(r)).sort();
+      const uniqueAbsentees = [...new Set([...fnAbsSet, ...anAbsSet])].sort();
+
+      const dayP = (fn ? fn.P : 0) + (an ? an.P : 0);
+      const dayA = (fn ? fn.A : 0) + (an ? an.A : 0);
+      const dayTotal = dayP + dayA;
+      const dayPct = calcPct(dayP, dayTotal);
+
+      let dailyStatus = 'Complete';
+      if (fn && an) {
+        dailyStatus = dayA === 0 && dayTotal > 0 ? 'Full (100%)' : 'Both FN & AN';
+      } else if (fn && !an) {
+        dailyStatus = 'FN Only';
+      } else if (!fn && an) {
+        dailyStatus = 'AN Only';
+      }
+
+      return {
+        date,
+        dayName: getDayNameShort(date),
+        fn,
+        an,
+        dayP,
+        dayA,
+        dayTotal,
+        dayPct,
+        bothAbsent,
+        onlyFnAbsent,
+        onlyAnAbsent,
+        uniqueAbsentees,
+        dailyStatus
+      };
+    });
+
+    const studentRows = students.map((s) => {
+      const acc = stuMap[s.roll];
+      const fnTotal = acc.fnP + acc.fnA;
+      const anTotal = acc.anP + acc.anA;
+      const totalP = acc.fnP + acc.anP;
+      const totalA = acc.fnA + acc.anA;
+      const total = totalP + totalA;
+      const fnPct = calcPct(acc.fnP, fnTotal);
+      const anPct = calcPct(acc.anP, anTotal);
+      const pct = calcPct(totalP, total);
+
+      let status = 'No Data';
+      let statusKey = 'neutral';
+      if (total > 0) {
+        if (totalA === 0) { status = 'Perfect'; statusKey = 'perfect'; }
+        else if (pct >= threshold) { status = 'Good'; statusKey = 'good'; }
+        else if (pct >= 60) { status = 'Low'; statusKey = 'low'; }
+        else { status = 'Critical'; statusKey = 'critical'; }
+      }
+
+      const absentDetails = Object.keys(acc.absentByDate).sort().map((d) => ({
+        date: d,
+        sessions: ['FN', 'AN'].filter((t) => acc.absentByDate[d].has(t))
+      }));
+      const absentText = absentDetails.length
+        ? absentDetails.map((item) => `${fmtDateShort(item.date)} (${item.sessions.join(', ')})`).join(', ')
+        : '—';
+
+      return {
+        roll: s.roll,
+        institute: inst,
+        fnP: acc.fnP, fnA: acc.fnA, fnTotal, fnPct,
+        anP: acc.anP, anA: acc.anA, anTotal, anPct,
+        totalP, totalA, total, pct,
+        status, statusKey,
+        absentDetails,
+        absentText,
+        isAbsentee: totalA > 0,
+        isBelowThreshold: pct !== null && pct < threshold
+      };
+    });
+
+    const absenteeRows = studentRows
+      .filter((r) => r.isAbsentee)
+      .sort((a, b) => (a.pct ?? 0) - (b.pct ?? 0) || b.totalA - a.totalA || a.roll.localeCompare(b.roll));
+
+    const overallP = fnP + anP;
+    const overallA = fnA + anA;
+    const overallTotal = overallP + overallA;
+    const validDayPcts = dailyRows.filter((d) => d.dayPct !== null).map((d) => d.dayPct);
+    const avgDailyPct = validDayPcts.length
+      ? Math.round((validDayPcts.reduce((a, b) => a + b, 0) / validDayPcts.length) * 10) / 10
+      : null;
+
+    return {
+      inst,
+      name: getInstName(inst),
+      shortName: getInstName(inst, true),
+      totalStudents: students.length,
+      threshold,
+      dates,
+      dailyRows,
+      studentRows,
+      absenteeRows,
+      totals: {
+        totalDays: dates.length,
+        bothSessionsDays,
+        fnSessions, fnP, fnA, fnTotal: fnP + fnA, fnPct: calcPct(fnP, fnP + fnA),
+        anSessions, anP, anA, anTotal: anP + anA, anPct: calcPct(anP, anP + anA),
+        overallSessions: fnSessions + anSessions,
+        overallP, overallA, overallTotal,
+        overallPct: calcPct(overallP, overallTotal),
+        avgDailyPct,
+        randomChecksCount,
+        belowThresholdCount: studentRows.filter((r) => r.isBelowThreshold).length,
+        criticalCount: studentRows.filter((r) => r.statusKey === 'critical').length,
+        perfectCount: studentRows.filter((r) => r.statusKey === 'perfect').length,
+        studentsWithAbsenceCount: absenteeRows.length
+      }
+    };
+  }
+
+  function calcCombinedFnAnTotals(summaries) {
+    const sum = (fn) => summaries.reduce((acc, s) => acc + fn(s.totals), 0);
+    const totalStudents = summaries.reduce((acc, s) => acc + s.totalStudents, 0);
+    const fnP = sum((t) => t.fnP), fnA = sum((t) => t.fnA);
+    const anP = sum((t) => t.anP), anA = sum((t) => t.anA);
+    const overallP = fnP + anP, overallA = fnA + anA;
+    const uniqueDates = new Set();
+    summaries.forEach((s) => s.dates.forEach((d) => uniqueDates.add(d)));
+    return {
+      totalStudents,
+      totalDays: uniqueDates.size,
+      fnSessions: sum((t) => t.fnSessions),
+      fnP, fnA, fnTotal: fnP + fnA, fnPct: calcPct(fnP, fnP + fnA),
+      anSessions: sum((t) => t.anSessions),
+      anP, anA, anTotal: anP + anA, anPct: calcPct(anP, anP + anA),
+      overallSessions: sum((t) => t.overallSessions),
+      overallP, overallA, overallTotal: overallP + overallA,
+      overallPct: calcPct(overallP, overallP + overallA),
+      randomChecksCount: sum((t) => t.randomChecksCount),
+      belowThresholdCount: sum((t) => t.belowThresholdCount),
+      criticalCount: sum((t) => t.criticalCount),
+      perfectCount: sum((t) => t.perfectCount),
+      studentsWithAbsenceCount: sum((t) => t.studentsWithAbsenceCount)
+    };
+  }
+
+  function statusBadgeHtml(status, statusKey) {
+    const cls = statusKey === 'perfect' ? 'badge-success'
+      : statusKey === 'good' ? 'badge-primary'
+      : statusKey === 'low' ? 'badge-warning'
+      : statusKey === 'critical' ? 'badge-danger'
+      : 'badge-neutral';
+    return `<span class="badge ${cls}">${esc(status)}</span>`;
+  }
+
+  function dailyStatusBadgeHtml(status) {
+    const cls = status === 'Full (100%)' ? 'badge-success'
+      : status === 'Both FN & AN' ? 'badge-primary'
+      : 'badge-warning';
+    return `<span class="badge ${cls}">${esc(status)}</span>`;
+  }
+
+  function pctColorClass(pct, threshold) {
+    if (pct === null) return '';
+    if (pct < 60) return 'sum-pct-crit';
+    if (pct < threshold) return 'sum-pct-low';
+    return 'sum-pct-good';
+  }
+
+  function renderAttendanceSummary() {
+    const instCodes = ui.institute === 'ALL' ? ['KOL', 'SHL'] : [ui.institute];
+    const summaries = instCodes.map((code) => buildFnAnInstituteSummary(code));
+    const combined = calcCombinedFnAnTotals(summaries);
+    const periodLabel = getSumPeriodLabel();
+    const threshold = Number(state.settings.attendanceThreshold) || 75;
+    const { from, to } = getNormalizedSumRange();
+
+    const filterBar = `
+      <div class="card no-print" style="margin-bottom:16px">
+        <div class="toolbar" style="margin-bottom:0">
+          <div class="toolbar-group">
+            <label for="att-sum-month" class="field-hint" style="font-weight:700;color:var(--text-secondary)">Period:</label>
+            <select id="att-sum-month" class="select">
+              <option value="ALL" ${ui.attSumMonth === 'ALL' ? 'selected' : ''}>All Months (Jan–Mar 2027)</option>
+              <option value="2027-01" ${ui.attSumMonth === '2027-01' ? 'selected' : ''}>January 2027</option>
+              <option value="2027-02" ${ui.attSumMonth === '2027-02' ? 'selected' : ''}>February 2027</option>
+              <option value="2027-03" ${ui.attSumMonth === '2027-03' ? 'selected' : ''}>March 2027</option>
+              <option value="CUSTOM" ${ui.attSumMonth === 'CUSTOM' ? 'selected' : ''}>Custom Date Range</option>
+            </select>
+            ${ui.attSumMonth === 'CUSTOM' ? `
+              <input id="att-sum-from" class="input" type="date" value="${esc(from)}" min="2027-01-01" max="2027-03-31" aria-label="From date" />
+              <span class="field-hint">to</span>
+              <input id="att-sum-to" class="input" type="date" value="${esc(to)}" min="2027-01-01" max="2027-03-31" aria-label="To date" />
+            ` : ''}
+            <select id="att-sum-student-filter" class="select" aria-label="Filter student table">
+              <option value="ALL" ${ui.attSumStudentFilter === 'ALL' ? 'selected' : ''}>Student Table: All</option>
+              <option value="ABSENT" ${ui.attSumStudentFilter === 'ABSENT' ? 'selected' : ''}>Absentees Only</option>
+              <option value="LOW" ${ui.attSumStudentFilter === 'LOW' ? 'selected' : ''}>Below ${threshold}% Only</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <button class="btn btn-sm btn-outline" data-action="export-fnan-summary-csv">Export CSV ↓</button>
+            <button class="btn btn-sm btn-outline" data-action="print-page">Print ⎙</button>
+            <button class="btn btn-sm btn-primary" data-action="download-att-pdf">Download PDF Report ↓</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Executive KPI Strip
+    const kpiStrip = `
+      <div class="sum-kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Overall FN + AN %</div>
+          <div class="kpi-value tabular ${pctColorClass(combined.overallPct, threshold)}">${combined.overallPct !== null ? combined.overallPct + '%' : '—'}</div>
+          <div class="kpi-meta tabular">${combined.overallP}P / ${combined.overallA}A (${combined.overallTotal} marks)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Morning (FN) %</div>
+          <div class="kpi-value tabular ${pctColorClass(combined.fnPct, threshold)}">${combined.fnPct !== null ? combined.fnPct + '%' : '—'}</div>
+          <div class="kpi-meta tabular">${combined.fnSessions} sess • ${combined.fnP}P / ${combined.fnA}A</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Afternoon (AN) %</div>
+          <div class="kpi-value tabular ${pctColorClass(combined.anPct, threshold)}">${combined.anPct !== null ? combined.anPct + '%' : '—'}</div>
+          <div class="kpi-meta tabular">${combined.anSessions} sess • ${combined.anP}P / ${combined.anA}A</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Reporting Days</div>
+          <div class="kpi-value tabular">${combined.totalDays}</div>
+          <div class="kpi-meta tabular">${combined.overallSessions} total FN/AN sessions</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Absentees / Low</div>
+          <div class="kpi-value tabular ${combined.belowThresholdCount > 0 ? 'sum-pct-crit' : ''}">${combined.studentsWithAbsenceCount} <span style="font-size:14px;font-weight:600;color:var(--text-muted)">/ ${combined.belowThresholdCount} &lt;${threshold}%</span></div>
+          <div class="kpi-meta tabular">${combined.perfectCount} perfect (100%)</div>
+        </div>
+      </div>
+    `;
+
+    // Institute-wise comparison table when viewing Both Institutes
+    const compareCard = summaries.length > 1 ? `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Institute-wise FN &amp; AN Summary Comparison</h2>
+            <p class="card-subtitle">Period: <strong>${esc(periodLabel)}</strong> • Attendance Threshold: <strong>${threshold}%</strong></p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Institute</th>
+                <th>Students</th>
+                <th>Days</th>
+                <th>FN Sess</th>
+                <th>FN P / A</th>
+                <th>FN %</th>
+                <th>AN Sess</th>
+                <th>AN P / A</th>
+                <th>AN %</th>
+                <th>Overall P / A</th>
+                <th>Overall %</th>
+                <th>Absentees</th>
+                <th>&lt;${threshold}%</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${summaries.map((sm) => {
+                const t = sm.totals;
+                const isKol = sm.inst === 'KOL';
+                return `<tr>
+                  <td><span class="badge ${isKol ? 'badge-kol' : 'badge-shl'}">${esc(sm.name)}</span></td>
+                  <td class="tabular">${sm.totalStudents}</td>
+                  <td class="tabular">${t.totalDays}</td>
+                  <td class="tabular">${t.fnSessions}</td>
+                  <td class="tabular">${t.fnP} / ${t.fnA}</td>
+                  <td class="tabular ${pctColorClass(t.fnPct, threshold)}"><strong>${t.fnPct !== null ? t.fnPct + '%' : '—'}</strong></td>
+                  <td class="tabular">${t.anSessions}</td>
+                  <td class="tabular">${t.anP} / ${t.anA}</td>
+                  <td class="tabular ${pctColorClass(t.anPct, threshold)}"><strong>${t.anPct !== null ? t.anPct + '%' : '—'}</strong></td>
+                  <td class="tabular">${t.overallP} / ${t.overallA}</td>
+                  <td class="tabular ${pctColorClass(t.overallPct, threshold)}"><strong>${t.overallPct !== null ? t.overallPct + '%' : '—'}</strong></td>
+                  <td class="tabular">${t.studentsWithAbsenceCount}</td>
+                  <td class="tabular ${t.belowThresholdCount > 0 ? 'sum-pct-crit' : ''}"><strong>${t.belowThresholdCount}</strong></td>
+                </tr>`;
+              }).join('')}
+              <tr class="sum-total-row">
+                <td><strong>Combined Total</strong></td>
+                <td class="tabular"><strong>${combined.totalStudents}</strong></td>
+                <td class="tabular"><strong>${combined.totalDays}</strong></td>
+                <td class="tabular"><strong>${combined.fnSessions}</strong></td>
+                <td class="tabular"><strong>${combined.fnP} / ${combined.fnA}</strong></td>
+                <td class="tabular ${pctColorClass(combined.fnPct, threshold)}"><strong>${combined.fnPct !== null ? combined.fnPct + '%' : '—'}</strong></td>
+                <td class="tabular"><strong>${combined.anSessions}</strong></td>
+                <td class="tabular"><strong>${combined.anP} / ${combined.anA}</strong></td>
+                <td class="tabular ${pctColorClass(combined.anPct, threshold)}"><strong>${combined.anPct !== null ? combined.anPct + '%' : '—'}</strong></td>
+                <td class="tabular"><strong>${combined.overallP} / ${combined.overallA}</strong></td>
+                <td class="tabular ${pctColorClass(combined.overallPct, threshold)}"><strong>${combined.overallPct !== null ? combined.overallPct + '%' : '—'}</strong></td>
+                <td class="tabular"><strong>${combined.studentsWithAbsenceCount}</strong></td>
+                <td class="tabular"><strong>${combined.belowThresholdCount}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : '';
+
+    const instSections = summaries.map((sm) => {
+      const isKol = sm.inst === 'KOL';
+      const t = sm.totals;
+      const accentVar = isKol ? 'var(--kol)' : 'var(--shl)';
+      const badgeCls = isKol ? 'badge-kol' : 'badge-shl';
+      const barCls = isKol ? 'bar-kol' : 'bar-shl';
+
+      const visibleStudents = ui.attSumStudentFilter === 'ABSENT'
+        ? sm.studentRows.filter((r) => r.isAbsentee)
+        : ui.attSumStudentFilter === 'LOW'
+          ? sm.studentRows.filter((r) => r.isBelowThreshold)
+          : sm.studentRows;
+
+      const renderAbsRollList = (rolls) => {
+        if (!rolls || rolls.length === 0) return '<span class="field-hint">None</span>';
+        return rolls.map((r) => `<button class="sum-abs-pill" data-open-roll="${esc(r)}">${esc(r)}</button>`).join('');
+      };
+
+      const dailySection = sm.dailyRows.length === 0
+        ? `<div class="empty-state" style="padding:26px 16px"><p style="margin:0">No FN or AN attendance sessions recorded for <strong>${esc(sm.name)}</strong> in <strong>${esc(periodLabel)}</strong>.</p></div>`
+        : `
+          <div class="table-wrap" style="margin-bottom:18px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date &amp; Day</th>
+                  <th>FN Session</th>
+                  <th>FN %</th>
+                  <th>AN Session</th>
+                  <th>AN %</th>
+                  <th>Daily P / A</th>
+                  <th>Daily %</th>
+                  <th>Daily Status</th>
+                  <th>FN Absentees</th>
+                  <th>AN Absentees</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sm.dailyRows.map((d) => `
+                  <tr>
+                    <td style="white-space:nowrap"><strong>${fmtDate(d.date)}</strong><div class="field-hint">${esc(d.dayName)}</div></td>
+                    <td class="tabular" style="white-space:nowrap">${d.fn ? `<strong>${d.fn.P}P / ${d.fn.A}A</strong><div class="field-hint">${fmtTime12(d.fn.time)}</div>` : '<span class="field-hint">Not recorded</span>'}</td>
+                    <td class="tabular ${d.fn ? pctColorClass(d.fn.pct, threshold) : ''}"><strong>${d.fn && d.fn.pct !== null ? d.fn.pct + '%' : '—'}</strong></td>
+                    <td class="tabular" style="white-space:nowrap">${d.an ? `<strong>${d.an.P}P / ${d.an.A}A</strong><div class="field-hint">${fmtTime12(d.an.time)}</div>` : '<span class="field-hint">Not recorded</span>'}</td>
+                    <td class="tabular ${d.an ? pctColorClass(d.an.pct, threshold) : ''}"><strong>${d.an && d.an.pct !== null ? d.an.pct + '%' : '—'}</strong></td>
+                    <td class="tabular" style="white-space:nowrap"><strong>${d.dayP} / ${d.dayA}</strong><div class="field-hint">${d.dayTotal} marks</div></td>
+                    <td class="tabular ${pctColorClass(d.dayPct, threshold)}"><strong>${d.dayPct !== null ? d.dayPct + '%' : '—'}</strong></td>
+                    <td style="white-space:nowrap">${dailyStatusBadgeHtml(d.dailyStatus)}${d.bothAbsent.length ? `<div class="field-hint" style="color:var(--danger);font-weight:600;margin-top:2px">${d.bothAbsent.length} absent both</div>` : ''}</td>
+                    <td class="sum-abs-cell">${d.fn ? renderAbsRollList(d.fn.absentees) : '<span class="field-hint">—</span>'}</td>
+                    <td class="sum-abs-cell">${d.an ? renderAbsRollList(d.an.absentees) : '<span class="field-hint">—</span>'}</td>
+                  </tr>
+                `).join('')}
+                <tr class="sum-total-row">
+                  <td><strong>Total / Avg</strong></td>
+                  <td class="tabular"><strong>${t.fnP}P / ${t.fnA}A</strong></td>
+                  <td class="tabular ${pctColorClass(t.fnPct, threshold)}"><strong>${t.fnPct !== null ? t.fnPct + '%' : '—'}</strong></td>
+                  <td class="tabular"><strong>${t.anP}P / ${t.anA}A</strong></td>
+                  <td class="tabular ${pctColorClass(t.anPct, threshold)}"><strong>${t.anPct !== null ? t.anPct + '%' : '—'}</strong></td>
+                  <td class="tabular"><strong>${t.overallP} / ${t.overallA}</strong></td>
+                  <td class="tabular ${pctColorClass(t.overallPct, threshold)}"><strong>${t.overallPct !== null ? t.overallPct + '%' : '—'}</strong></td>
+                  <td colspan="3" class="field-hint"><strong>${t.totalDays}</strong> days (${t.bothSessionsDays} with both FN &amp; AN) • Avg daily: <strong>${t.avgDailyPct !== null ? t.avgDailyPct + '%' : '—'}</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        `;
+
+      const absenteeSection = `
+        <h3 class="sum-subheading">Absentee Status Summary (${sm.absenteeRows.length} student${sm.absenteeRows.length === 1 ? '' : 's'} with absences)</h3>
+        ${sm.absenteeRows.length === 0
+          ? `<div class="sum-empty-inline">${t.overallTotal > 0 ? 'All students have 100% FN & AN attendance in this period!' : 'No attendance records in this period yet.'}</div>`
+          : `
+            <div class="table-wrap" style="margin-bottom:18px;max-height:360px">
+              <table>
+                <thead>
+                  <tr>
+                    <th class="sticky-col">Roll No</th>
+                    <th>FN (P/T)</th>
+                    <th>FN %</th>
+                    <th>AN (P/T)</th>
+                    <th>AN %</th>
+                    <th>Absent</th>
+                    <th>Overall %</th>
+                    <th>Status</th>
+                    <th>Absent Dates &amp; Sessions (FN / AN)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${sm.absenteeRows.map((r) => `
+                    <tr>
+                      <td class="sticky-col"><button class="roll-link" data-open-roll="${esc(r.roll)}">${esc(r.roll)}</button></td>
+                      <td class="tabular">${r.fnP}/${r.fnTotal}</td>
+                      <td class="tabular ${pctColorClass(r.fnPct, threshold)}">${r.fnPct !== null ? r.fnPct + '%' : '—'}</td>
+                      <td class="tabular">${r.anP}/${r.anTotal}</td>
+                      <td class="tabular ${pctColorClass(r.anPct, threshold)}">${r.anPct !== null ? r.anPct + '%' : '—'}</td>
+                      <td class="tabular sum-pct-crit"><strong>${r.totalA}</strong></td>
+                      <td class="tabular ${pctColorClass(r.pct, threshold)}"><strong>${r.pct !== null ? r.pct + '%' : '—'}</strong></td>
+                      <td>${statusBadgeHtml(r.status, r.statusKey)}</td>
+                      <td class="sum-dates-cell">${esc(r.absentText)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+      `;
+
+      const studentSection = `
+        <h3 class="sum-subheading">Student-wise FN &amp; AN Attendance Status (${visibleStudents.length} of ${sm.totalStudents})</h3>
+        <div class="table-wrap" style="max-height:460px">
+          <table>
+            <thead>
+              <tr>
+                <th class="sticky-col">Roll No</th>
+                <th>FN (P/T)</th>
+                <th>FN %</th>
+                <th>AN (P/T)</th>
+                <th>AN %</th>
+                <th>Total P / A</th>
+                <th>Overall %</th>
+                <th style="min-width:90px">Progress</th>
+                <th>Status</th>
+                <th>Absent Sessions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${visibleStudents.length === 0
+                ? `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:18px">No students match the selected filter.</td></tr>`
+                : visibleStudents.map((r) => `
+                  <tr>
+                    <td class="sticky-col"><button class="roll-link" data-open-roll="${esc(r.roll)}">${esc(r.roll)}</button></td>
+                    <td class="tabular">${r.fnTotal ? `${r.fnP}/${r.fnTotal}` : '—'}</td>
+                    <td class="tabular ${pctColorClass(r.fnPct, threshold)}">${r.fnPct !== null ? r.fnPct + '%' : '—'}</td>
+                    <td class="tabular">${r.anTotal ? `${r.anP}/${r.anTotal}` : '—'}</td>
+                    <td class="tabular ${pctColorClass(r.anPct, threshold)}">${r.anPct !== null ? r.anPct + '%' : '—'}</td>
+                    <td class="tabular">${r.total ? `${r.totalP} / ${r.totalA}` : '—'}</td>
+                    <td class="tabular ${pctColorClass(r.pct, threshold)}"><strong>${r.pct !== null ? r.pct + '%' : '—'}</strong></td>
+                    <td><div class="progress" style="height:7px"><div class="progress-bar ${r.pct !== null && r.pct < threshold ? 'bar-danger' : barCls}" style="width:${r.pct || 0}%"></div></div></td>
+                    <td>${statusBadgeHtml(r.status, r.statusKey)}</td>
+                    <td class="sum-dates-cell">${esc(r.absentText)}</td>
+                  </tr>
+                `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      return `
+        <div class="card sum-inst-card" style="border-top:4px solid ${accentVar}">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="badge ${badgeCls}" style="font-size:12px;padding:4px 10px">${esc(sm.name)}</span>
+                <span>Daily FN &amp; AN Attendance Summary</span>
+              </h2>
+              <p class="card-subtitle tabular">
+                Period: <strong>${esc(periodLabel)}</strong> •
+                ${sm.totalStudents} students •
+                FN: <strong>${t.fnPct !== null ? t.fnPct + '%' : '—'}</strong> •
+                AN: <strong>${t.anPct !== null ? t.anPct + '%' : '—'}</strong> •
+                Overall: <strong>${t.overallPct !== null ? t.overallPct + '%' : '—'}</strong>
+                ${t.randomChecksCount ? ` • (${t.randomChecksCount} extra random spot check${t.randomChecksCount === 1 ? '' : 's'} excluded from FN/AN)` : ''}
+              </p>
+            </div>
+            <button class="btn btn-sm ${isKol ? 'btn-kol' : 'btn-shl'} no-print" data-action="download-inst-pdf" data-inst="${sm.inst}">PDF (${esc(sm.shortName)}) ↓</button>
+          </div>
+          <h3 class="sum-subheading">Daily FN &amp; AN Attendance Log</h3>
+          ${dailySection}
+          ${absenteeSection}
+          ${studentSection}
+        </div>
+      `;
+    }).join('');
+
+    return filterBar + kpiStrip + compareCard + instSections;
+  }
+
+  function exportFnAnSummaryCsv() {
+    const instCodes = ui.institute === 'ALL' ? ['KOL', 'SHL'] : [ui.institute];
+    const lines = [];
+    const periodLabel = getSumPeriodLabel();
+    lines.push(['AFIH Daily Attendance Summary (FN & AN)', periodLabel, `Threshold: ${state.settings.attendanceThreshold}%`].map(csvCell).join(','));
+    lines.push('');
+
+    instCodes.forEach((code) => {
+      const sm = buildFnAnInstituteSummary(code);
+      lines.push([`${sm.name} — Daily FN & AN Log`].map(csvCell).join(','));
+      lines.push(['Date', 'Day', 'FN_Time', 'FN_Present', 'FN_Absent', 'FN_Pct', 'AN_Time', 'AN_Present', 'AN_Absent', 'AN_Pct', 'Daily_Present', 'Daily_Absent', 'Daily_Pct', 'Daily_Status', 'FN_Absentees', 'AN_Absentees', 'Absent_Both'].map(csvCell).join(','));
+      sm.dailyRows.forEach((d) => {
+        lines.push([
+          d.date, d.dayName,
+          d.fn ? d.fn.time : '', d.fn ? d.fn.P : '', d.fn ? d.fn.A : '', d.fn && d.fn.pct !== null ? d.fn.pct : '',
+          d.an ? d.an.time : '', d.an ? d.an.P : '', d.an ? d.an.A : '', d.an && d.an.pct !== null ? d.an.pct : '',
+          d.dayP, d.dayA, d.dayPct ?? '', d.dailyStatus,
+          d.fn ? d.fn.absentees.join(' ') : '',
+          d.an ? d.an.absentees.join(' ') : '',
+          d.bothAbsent.join(' ')
+        ].map(csvCell).join(','));
+      });
+      lines.push('');
+      lines.push([`${sm.name} — Student-wise FN & AN Summary & Absentee Status`].map(csvCell).join(','));
+      lines.push(['RollNo', 'Institute', 'FN_Present', 'FN_Total', 'FN_Pct', 'AN_Present', 'AN_Total', 'AN_Pct', 'Total_Present', 'Total_Absent', 'Overall_Pct', 'Status', 'Absent_Dates_Sessions'].map(csvCell).join(','));
+      sm.studentRows.forEach((r) => {
+        lines.push([
+          r.roll, sm.name,
+          r.fnP, r.fnTotal, r.fnPct ?? '',
+          r.anP, r.anTotal, r.anPct ?? '',
+          r.totalP, r.totalA, r.pct ?? '',
+          r.status, r.absentText === '—' ? '' : r.absentText
+        ].map(csvCell).join(','));
+      });
+      lines.push('');
+    });
+
+    downloadFile(`AFIH_FN_AN_Summary_${scopeTag()}_${dateStamp()}.csv`, lines.join('\n'));
+    toast(`FN & AN Summary CSV downloaded (${scopeTag()}).`, 'success');
+  }
+
+  /* ---------------- Pure-JS PDF 1.4 Generator (Zero Dependencies) ---------------- */
+  const PDF_HELV_WIDTHS = {
+    32:278,33:278,34:355,35:556,36:556,37:889,38:667,39:191,40:333,41:333,42:389,43:584,44:278,45:333,46:278,47:278,
+    48:556,49:556,50:556,51:556,52:556,53:556,54:556,55:556,56:556,57:556,58:278,59:278,60:584,61:584,62:584,63:556,
+    64:1015,65:667,66:667,67:722,68:722,69:667,70:611,71:778,72:722,73:278,74:500,75:667,76:556,77:833,78:722,79:778,
+    80:667,81:778,82:722,83:667,84:611,85:722,86:667,87:944,88:667,89:667,90:611,91:278,92:278,93:278,94:469,95:556,
+    96:333,97:556,98:556,99:500,100:556,101:556,102:278,103:556,104:556,105:222,106:222,107:500,108:222,109:833,110:556,111:556,
+    112:556,113:556,114:333,115:500,116:278,117:556,118:500,119:722,120:500,121:500,122:500,123:334,124:260,125:334,126:584
+  };
+
+  function pdfSanitize(str) {
+    return String(str ?? '')
+      .replace(/[\u2013\u2014\u2212]/g, '-')
+      .replace(/[\u2022\u00B7]/g, '|')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/\u2265/g, '>=')
+      .replace(/\u2264/g, '<=')
+      .replace(/\u2192/g, '->')
+      .replace(/\u00D7/g, 'x')
+      .replace(/\u2026/g, '...')
+      .replace(/[^\x20-\x7E]/g, '');
+  }
+
+  function pdfEsc(str) {
+    return pdfSanitize(str).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  }
+
+  function pdfHexRgb(hex) {
+    const h = hex.replace('#', '');
+    const r = parseInt(h.slice(0, 2), 16) / 255;
+    const g = parseInt(h.slice(2, 4), 16) / 255;
+    const b = parseInt(h.slice(4, 6), 16) / 255;
+    return `${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)}`;
+  }
+
+  function pdfTextWidth(str, fontSize, fontKey = 'R') {
+    const clean = pdfSanitize(str);
+    let w = 0;
+    for (let i = 0; i < clean.length; i++) {
+      w += PDF_HELV_WIDTHS[clean.charCodeAt(i)] || 556;
+    }
+    const boldFactor = fontKey === 'B' ? 1.05 : 1.0;
+    return (w / 1000) * fontSize * boldFactor;
+  }
+
+  function pdfWrapText(str, maxWidth, fontSize, fontKey = 'R') {
+    const clean = pdfSanitize(str).trim();
+    if (!clean) return [''];
+    if (maxWidth <= 8) return [clean];
+    const words = clean.split(/\s+/);
+    const lines = [];
+    let cur = '';
+    for (const word of words) {
+      const candidate = cur ? `${cur} ${word}` : word;
+      if (pdfTextWidth(candidate, fontSize, fontKey) <= maxWidth) {
+        cur = candidate;
+      } else {
+        if (cur) lines.push(cur);
+        // If single token exceeds maxWidth, split characters
+        if (pdfTextWidth(word, fontSize, fontKey) > maxWidth) {
+          let chunk = '';
+          for (const ch of word) {
+            if (pdfTextWidth(chunk + ch, fontSize, fontKey) > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          cur = chunk;
+        } else {
+          cur = word;
+        }
+      }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function createPdfDoc() {
+    // A4 Landscape
+    const PW = 841.89;
+    const PH = 595.28;
+    const ML = 28;
+    const MR = 28;
+    const MT = 28;
+    const MB = 34;
+    const CW = PW - ML - MR;
+
+    const pages = []; // array of command strings
+    let cur = -1;
+    let y = PH - MT;
+
+    const fontMap = { R: '/F1', B: '/F2', I: '/F3' };
+
+    const addPage = (onNewPageHeader) => {
+      pages.push([]);
+      cur = pages.length - 1;
+      y = PH - MT;
+      if (typeof onNewPageHeader === 'function') onNewPageHeader();
+    };
+
+    const cmd = (c) => pages[cur].push(c);
+
+    const rectFill = (x, yTop, w, h, fillHex) => {
+      cmd(`q ${pdfHexRgb(fillHex)} rg ${x.toFixed(2)} ${(yTop - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f Q`);
+    };
+
+    const rectStroke = (x, yTop, w, h, strokeHex, lw = 0.5) => {
+      cmd(`q ${pdfHexRgb(strokeHex)} RG ${lw.toFixed(2)} w ${x.toFixed(2)} ${(yTop - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S Q`);
+    };
+
+    const rectBox = (x, yTop, w, h, fillHex, strokeHex, lw = 0.5) => {
+      cmd(`q ${pdfHexRgb(fillHex)} rg ${pdfHexRgb(strokeHex)} RG ${lw.toFixed(2)} w ${x.toFixed(2)} ${(yTop - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re B Q`);
+    };
+
+    const line = (x1, y1, x2, y2, strokeHex, lw = 0.5) => {
+      cmd(`q ${pdfHexRgb(strokeHex)} RG ${lw.toFixed(2)} w ${x1.toFixed(2)} ${y1.toFixed(2)} m ${x2.toFixed(2)} ${y2.toFixed(2)} l S Q`);
+    };
+
+    const text = (str, x, yBaseline, size, opts = {}) => {
+      const fKey = opts.font || 'R';
+      const color = opts.color || '#0f172a';
+      const align = opts.align || 'left';
+      const clean = pdfSanitize(str);
+      if (!clean) return;
+      let tx = x;
+      if (align === 'center') tx = x - pdfTextWidth(clean, size, fKey) / 2;
+      else if (align === 'right') tx = x - pdfTextWidth(clean, size, fKey);
+      cmd(`BT ${fontMap[fKey] || '/F1'} ${size.toFixed(2)} Tf ${pdfHexRgb(color)} rg 1 0 0 1 ${tx.toFixed(2)} ${yBaseline.toFixed(2)} Tm (${pdfEsc(clean)}) Tj ET`);
+    };
+
+    const ensureSpace = (needed, onNewPage) => {
+      if (y - needed < MB) {
+        addPage(onNewPage);
+        return true;
+      }
+      return false;
+    };
+
+    const drawTable = (cols, rows, opts = {}) => {
+      const fontSize = opts.fontSize || 7.2;
+      const headFontSize = opts.headFontSize || 7.0;
+      const padX = opts.padX || 4;
+      const padY = opts.padY || 3.5;
+      const lineH = opts.lineH || (fontSize + 2.4);
+      const minRowH = opts.minRowH || 15;
+      const headColor = opts.headColor || '#0f3d5e';
+      const onPageBreakHeader = opts.onPageBreakHeader || null;
+
+      const drawHeaderRow = () => {
+        const headLinesList = cols.map((c) => pdfWrapText(c.label, c.w - padX * 2, headFontSize, 'B'));
+        const maxHeadLines = Math.max(1, ...headLinesList.map((l) => l.length));
+        const headH = Math.max(18, maxHeadLines * (headFontSize + 1.8) + padY * 2);
+        rectFill(ML, y, CW, headH, headColor);
+        let cx = ML;
+        cols.forEach((c, idx) => {
+          const lines = headLinesList[idx];
+          const blockH = lines.length * (headFontSize + 1.8);
+          let ly = y - (headH - blockH) / 2 - headFontSize * 0.78;
+          lines.forEach((ln) => {
+            const ax = c.align === 'right' ? cx + c.w - padX : c.align === 'center' ? cx + c.w / 2 : cx + padX;
+            text(ln, ax, ly, headFontSize, { font: 'B', color: '#ffffff', align: c.align || 'left' });
+            ly -= (headFontSize + 1.8);
+          });
+          cx += c.w;
+        });
+        y -= headH;
+      };
+
+      ensureSpace(38, onPageBreakHeader);
+      drawHeaderRow();
+
+      rows.forEach((row, rIdx) => {
+        const cells = cols.map((c) => {
+          const raw = row[c.key];
+          if (raw && typeof raw === 'object' && raw.text !== undefined) {
+            return {
+              text: String(raw.text),
+              color: raw.color || '#0f172a',
+              font: raw.font || (c.bold ? 'B' : 'R'),
+              bg: raw.bg || null,
+              lines: pdfWrapText(raw.text, c.w - padX * 2, fontSize, raw.font || (c.bold ? 'B' : 'R'))
+            };
+          }
+          const txt = String(raw ?? '');
+          const fKey = c.bold ? 'B' : 'R';
+          return {
+            text: txt,
+            color: row._color || '#0f172a',
+            font: row._bold ? 'B' : fKey,
+            bg: null,
+            lines: pdfWrapText(txt, c.w - padX * 2, fontSize, row._bold ? 'B' : fKey)
+          };
+        });
+
+        const maxLines = Math.max(1, ...cells.map((cl) => cl.lines.length));
+        const rowH = Math.max(minRowH, maxLines * lineH + padY * 2);
+
+        if (y - rowH < MB) {
+          addPage(onPageBreakHeader);
+          drawHeaderRow();
+        }
+
+        const rowBg = row._bg || (rIdx % 2 === 1 ? '#f8fafc' : '#ffffff');
+        rectFill(ML, y, CW, rowH, rowBg);
+
+        let cx = ML;
+        cols.forEach((c, cIdx) => {
+          const cl = cells[cIdx];
+          if (cl.bg) {
+            const bw = Math.min(c.w - 4, pdfTextWidth(cl.text, fontSize - 0.3, cl.font) + 8);
+            const bx = c.align === 'center' ? cx + (c.w - bw) / 2 : cx + 3;
+            rectFill(bx, y - (rowH - (fontSize + 4.5)) / 2, bw, fontSize + 4.5, cl.bg);
+          }
+          const blockH = cl.lines.length * lineH;
+          let ly = y - (rowH - blockH) / 2 - fontSize * 0.78 - 0.5;
+          cl.lines.forEach((ln) => {
+            const ax = c.align === 'right' ? cx + c.w - padX : c.align === 'center' ? cx + c.w / 2 : cx + padX;
+            text(ln, ax, ly, fontSize, { font: cl.font, color: cl.color, align: c.align || 'left' });
+            ly -= lineH;
+          });
+          // Subtle vertical divider
+          if (cIdx > 0) line(cx, y, cx, y - rowH, '#e2e8f0', 0.3);
+          cx += c.w;
+        });
+
+        line(ML, y - rowH, ML + CW, y - rowH, row._bold ? '#94a3b8' : '#e2e8f0', row._bold ? 0.7 : 0.4);
+        y -= rowH;
+      });
+    };
+
+    const finishAndBuild = (footerLeft) => {
+      const total = pages.length;
+      for (let i = 0; i < total; i++) {
+        cur = i;
+        line(ML, MB - 10, ML + CW, MB - 10, '#cbd5e1', 0.5);
+        text(footerLeft, ML, MB - 21, 7, { font: 'R', color: '#64748b' });
+        text(`Page ${i + 1} of ${total}`, ML + CW, MB - 21, 7, { font: 'B', color: '#475569', align: 'right' });
+      }
+
+      const objects = [];
+      objects.push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
+      const kids = pages.map((_, i) => `${7 + i * 2} 0 R`).join(' ');
+      objects.push(`2 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${total} >>\nendobj\n`);
+      objects.push(`3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n`);
+      objects.push(`4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n`);
+      objects.push(`5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>\nendobj\n`);
+
+      pages.forEach((cmds, i) => {
+        const stream = cmds.join('\n');
+        const cNum = 6 + i * 2;
+        const pNum = 7 + i * 2;
+        objects.push(`${cNum} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`);
+        objects.push(`${pNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW.toFixed(2)} ${PH.toFixed(2)}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents ${cNum} 0 R >>\nendobj\n`);
+      });
+
+      let pdf = '%PDF-1.4\n%\xE2\xE3\xCF\xD3\n';
+      // Build bytes cleanly so binary comment bytes are accurate
+      const encoder = (s) => {
+        const arr = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) arr[i] = s.charCodeAt(i) & 0xff;
+        return arr;
+      };
+      const offsets = [0];
+      let body = '';
+      // header length = 15 bytes ("%PDF-1.4\n" + 4 binary bytes + "\n")
+      const headerLen = pdf.length;
+      objects.forEach((obj) => {
+        offsets.push(headerLen + body.length);
+        body += obj;
+      });
+      const xrefStart = headerLen + body.length;
+      let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (let i = 1; i <= objects.length; i++) {
+        xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+      }
+      const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+      return encoder(pdf + body + xref + trailer);
+    };
+
+    return {
+      PW, PH, ML, MR, MT, MB, CW,
+      getY: () => y,
+      setY: (nv) => { y = nv; },
+      moveY: (delta) => { y -= delta; },
+      pageCount: () => pages.length,
+      addPage,
+      rectFill,
+      rectStroke,
+      rectBox,
+      line,
+      text,
+      ensureSpace,
+      drawTable,
+      finishAndBuild
+    };
+  }
+
+  function buildAttendanceSummaryPdfBytes(scopeInst = ui.institute) {
+    const instCodes = scopeInst === 'ALL' ? ['KOL', 'SHL'] : [scopeInst];
+    const summaries = instCodes.map((code) => buildFnAnInstituteSummary(code));
+    const combined = calcCombinedFnAnTotals(summaries);
+    const periodLabel = getSumPeriodLabel();
+    const threshold = Number(state.settings.attendanceThreshold) || 75;
+    const generatedAt = fmtTimestamp(new Date().toISOString());
+    const scopeLabel = scopeInst === 'ALL'
+      ? 'RLI Kolkata (48) & RLI Shillong (50) — Combined'
+      : getInstName(scopeInst);
+
+    const doc = createPdfDoc();
+    const { ML, CW } = doc;
+
+    const statusColors = (statusKey) => {
+      if (statusKey === 'perfect') return { color: '#047857', bg: '#ecfdf5' };
+      if (statusKey === 'good') return { color: '#0f3d5e', bg: '#e6eff6' };
+      if (statusKey === 'low') return { color: '#b45309', bg: '#fffbeb' };
+      if (statusKey === 'critical') return { color: '#b91c1c', bg: '#fef2f2' };
+      return { color: '#475569', bg: '#f1f5f9' };
+    };
+
+    const pctColor = (pct) => {
+      if (pct === null) return '#64748b';
+      if (pct < 60) return '#b91c1c';
+      if (pct < threshold) return '#b45309';
+      return '#047857';
+    };
+
+    const drawContinuationBar = (label, accentHex) => {
+      doc.rectFill(ML, doc.getY(), CW, 20, accentHex);
+      doc.text(label, ML + 8, doc.getY() - 13, 8.2, { font: 'B', color: '#ffffff' });
+      doc.text(`Period: ${periodLabel}`, ML + CW - 8, doc.getY() - 13, 7.5, { font: 'R', color: '#e2e8f0', align: 'right' });
+      doc.moveY(26);
+    };
+
+    // Page 1: Executive Header & Summary
+    doc.addPage();
+    doc.rectFill(ML, doc.getY(), CW, 58, '#0f3d5e');
+    doc.rectFill(ML, doc.getY() - 54, CW, 4, '#0891b2');
+    doc.text('AFIH DAILY ATTENDANCE SUMMARY REPORT (FN & AN)', ML + 14, doc.getY() - 22, 15, { font: 'B', color: '#ffffff' });
+    doc.text(`Scope: ${scopeLabel}   |   Period: ${periodLabel}`, ML + 14, doc.getY() - 36, 9, { font: 'R', color: '#bae6fd' });
+    doc.text(`Batch: ${state.settings.batchName || 'January-March 2027'}   |   FN: ${fmtTime12(state.settings.fnDefaultTime || '10:00')}   |   AN: ${fmtTime12(state.settings.anDefaultTime || '14:30')}   |   Threshold: ${threshold}%`, ML + 14, doc.getY() - 48, 7.8, { font: 'R', color: '#e2e8f0' });
+    doc.text(`Generated: ${generatedAt}`, ML + CW - 14, doc.getY() - 22, 7.6, { font: 'R', color: '#e0f2fe', align: 'right' });
+    doc.text('Privacy-First: Roll Numbers Only', ML + CW - 14, doc.getY() - 35, 7.2, { font: 'I', color: '#bae6fd', align: 'right' });
+    doc.moveY(68);
+
+    // Executive KPI Cards
+    const gap = 8;
+    const cardW = (CW - gap * 4) / 5;
+    const cardH = 54;
+    const kpiItems = [
+      { label: 'OVERALL FN + AN %', value: fmtPct(combined.overallPct), sub: `${combined.overallP}P / ${combined.overallA}A (${combined.overallTotal})`, pct: combined.overallPct, color: pctColor(combined.overallPct) },
+      { label: 'MORNING (FN) %', value: fmtPct(combined.fnPct), sub: `${combined.fnSessions} sess | ${combined.fnP}P / ${combined.fnA}A`, pct: combined.fnPct, color: pctColor(combined.fnPct) },
+      { label: 'AFTERNOON (AN) %', value: fmtPct(combined.anPct), sub: `${combined.anSessions} sess | ${combined.anP}P / ${combined.anA}A`, pct: combined.anPct, color: pctColor(combined.anPct) },
+      { label: 'REPORTING DAYS', value: String(combined.totalDays), sub: `${combined.overallSessions} total FN/AN sessions`, pct: null, color: '#0f3d5e' },
+      { label: 'ABSENTEES / BELOW THRESHOLD', value: `${combined.studentsWithAbsenceCount} / ${combined.belowThresholdCount}`, sub: `<${threshold}%: ${combined.belowThresholdCount} | 100%: ${combined.perfectCount}`, pct: null, color: combined.belowThresholdCount > 0 ? '#b91c1c' : '#047857' }
+    ];
+    const kpiTop = doc.getY();
+    kpiItems.forEach((k, idx) => {
+      const x = ML + idx * (cardW + gap);
+      doc.rectBox(x, kpiTop, cardW, cardH, '#f8fafc', '#cbd5e1', 0.6);
+      doc.rectFill(x, kpiTop, cardW, 3, k.color);
+      doc.text(k.label, x + 8, kpiTop - 13, 6.2, { font: 'B', color: '#475569' });
+      doc.text(k.value, x + 8, kpiTop - 32, 16, { font: 'B', color: k.color });
+      doc.text(k.sub, x + 8, kpiTop - 44, 6.5, { font: 'R', color: '#64748b' });
+      if (k.pct !== null) {
+        const bw = cardW - 16;
+        doc.rectFill(x + 8, kpiTop - 47, bw, 3.2, '#e2e8f0');
+        doc.rectFill(x + 8, kpiTop - 47, bw * Math.max(0, Math.min(100, k.pct)) / 100, 3.2, k.color);
+      }
+    });
+    doc.moveY(cardH + 14);
+
+    // Institute-wise comparison table
+    doc.text('1. INSTITUTE-WISE ATTENDANCE OVERVIEW (FN & AN)', ML, doc.getY() - 8, 9.2, { font: 'B', color: '#0f3d5e' });
+    doc.moveY(14);
+
+    const compCols = [
+      { key: 'inst', label: 'Institute', w: 120, bold: true },
+      { key: 'students', label: 'Students', w: 46, align: 'center' },
+      { key: 'days', label: 'Days', w: 38, align: 'center' },
+      { key: 'fnSess', label: 'FN Sess', w: 44, align: 'center' },
+      { key: 'fnPA', label: 'FN P / A', w: 60, align: 'center' },
+      { key: 'fnPct', label: 'FN %', w: 50, align: 'center', bold: true },
+      { key: 'anSess', label: 'AN Sess', w: 44, align: 'center' },
+      { key: 'anPA', label: 'AN P / A', w: 60, align: 'center' },
+      { key: 'anPct', label: 'AN %', w: 50, align: 'center', bold: true },
+      { key: 'allPA', label: 'Overall P / A', w: 72, align: 'center' },
+      { key: 'allPct', label: 'Overall %', w: 56, align: 'center', bold: true },
+      { key: 'perfect', label: '100%', w: 44, align: 'center' },
+      { key: 'abs', label: 'Absentees', w: 52, align: 'center' },
+      { key: 'low', label: `<${threshold}%`, w: CW - 736, align: 'center', bold: true }
+    ];
+
+    const compRows = summaries.map((sm) => {
+      const t = sm.totals;
+      return {
+        inst: { text: sm.name, color: sm.inst === 'KOL' ? '#0e7490' : '#6d28d9', font: 'B' },
+        students: sm.totalStudents,
+        days: t.totalDays,
+        fnSess: t.fnSessions,
+        fnPA: `${t.fnP} / ${t.fnA}`,
+        fnPct: { text: fmtPct(t.fnPct), color: pctColor(t.fnPct), font: 'B' },
+        anSess: t.anSessions,
+        anPA: `${t.anP} / ${t.anA}`,
+        anPct: { text: fmtPct(t.anPct), color: pctColor(t.anPct), font: 'B' },
+        allPA: `${t.overallP} / ${t.overallA}`,
+        allPct: { text: fmtPct(t.overallPct), color: pctColor(t.overallPct), font: 'B' },
+        perfect: t.perfectCount,
+        abs: t.studentsWithAbsenceCount,
+        low: { text: String(t.belowThresholdCount), color: t.belowThresholdCount > 0 ? '#b91c1c' : '#047857', font: 'B' }
+      };
+    });
+
+    if (summaries.length > 1) {
+      compRows.push({
+        _bg: '#e6eff6',
+        _bold: true,
+        inst: 'Combined Total',
+        students: combined.totalStudents,
+        days: combined.totalDays,
+        fnSess: combined.fnSessions,
+        fnPA: `${combined.fnP} / ${combined.fnA}`,
+        fnPct: { text: fmtPct(combined.fnPct), color: pctColor(combined.fnPct), font: 'B' },
+        anSess: combined.anSessions,
+        anPA: `${combined.anP} / ${combined.anA}`,
+        anPct: { text: fmtPct(combined.anPct), color: pctColor(combined.anPct), font: 'B' },
+        allPA: `${combined.overallP} / ${combined.overallA}`,
+        allPct: { text: fmtPct(combined.overallPct), color: pctColor(combined.overallPct), font: 'B' },
+        perfect: combined.perfectCount,
+        abs: combined.studentsWithAbsenceCount,
+        low: { text: String(combined.belowThresholdCount), color: combined.belowThresholdCount > 0 ? '#b91c1c' : '#047857', font: 'B' }
+      });
+    }
+
+    doc.drawTable(compCols, compRows, { fontSize: 7.4, headFontSize: 6.9, headColor: '#0f3d5e' });
+    doc.moveY(8);
+    if (combined.randomChecksCount > 0) {
+      doc.text(`Note: ${combined.randomChecksCount} extra random spot check session(s) in this period are excluded from mandatory FN & AN percentages above.`, ML, doc.getY() - 7, 7, { font: 'I', color: '#64748b' });
+      doc.moveY(12);
+    }
+
+    // Per-Institute Detailed Sections
+    summaries.forEach((sm, sIdx) => {
+      const isKol = sm.inst === 'KOL';
+      const accent = isKol ? '#0e7490' : '#6d28d9';
+      const accentSoft = isKol ? '#ecfeff' : '#f5f3ff';
+      const t = sm.totals;
+
+      // Put the second institute on a fresh page for clean separate printing
+      if (sIdx > 0 || doc.getY() < 310) {
+        doc.addPage();
+      } else {
+        doc.moveY(8);
+      }
+
+      // Institute banner
+      const contHeader = () => drawContinuationBar(`${sm.name} — Daily FN & AN Attendance Summary (continued)`, accent);
+      doc.rectFill(ML, doc.getY(), CW, 30, accent);
+      doc.text(`${sm.name.toUpperCase()} — DETAILED ATTENDANCE & ABSENTEE REPORT`, ML + 12, doc.getY() - 19, 11.2, { font: 'B', color: '#ffffff' });
+      doc.text(`Students: ${sm.totalStudents}  |  Days: ${t.totalDays}  |  FN: ${fmtPct(t.fnPct)}  |  AN: ${fmtPct(t.anPct)}  |  Overall: ${fmtPct(t.overallPct)}`, ML + CW - 12, doc.getY() - 19, 8, { font: 'B', color: '#ffffff', align: 'right' });
+      doc.moveY(38);
+
+      // Section A: Daily FN & AN Attendance Log
+      doc.ensureSpace(44, contHeader);
+      doc.text(`A. Daily FN & AN Attendance Status & Absentees — ${sm.name}`, ML, doc.getY() - 8, 8.8, { font: 'B', color: accent });
+      doc.moveY(13);
+
+      if (sm.dailyRows.length === 0) {
+        doc.rectBox(ML, doc.getY(), CW, 24, '#f8fafc', '#cbd5e1', 0.5);
+        doc.text(`No FN or AN attendance sessions recorded for ${sm.name} during ${periodLabel}.`, ML + 10, doc.getY() - 15, 7.8, { font: 'I', color: '#64748b' });
+        doc.moveY(32);
+      } else {
+        const dailyCols = [
+          { key: 'date', label: 'Date / Day', w: 68, bold: true },
+          { key: 'fnTime', label: 'FN Time', w: 42, align: 'center' },
+          { key: 'fnPA', label: 'FN P / A', w: 46, align: 'center' },
+          { key: 'fnPct', label: 'FN %', w: 40, align: 'center', bold: true },
+          { key: 'anTime', label: 'AN Time', w: 42, align: 'center' },
+          { key: 'anPA', label: 'AN P / A', w: 46, align: 'center' },
+          { key: 'anPct', label: 'AN %', w: 40, align: 'center', bold: true },
+          { key: 'dayPA', label: 'Day P/A', w: 46, align: 'center' },
+          { key: 'dayPct', label: 'Day %', w: 40, align: 'center', bold: true },
+          { key: 'status', label: 'Daily Status', w: 64, align: 'center' },
+          { key: 'fnAbs', label: 'FN Absentees (Roll Nos)', w: 156 },
+          { key: 'anAbs', label: 'AN Absentees (Roll Nos)', w: CW - 630 }
+        ];
+
+        const dailyTableRows = sm.dailyRows.map((d) => {
+          const dsColors = d.dailyStatus === 'Full (100%)'
+            ? { color: '#047857', bg: '#ecfdf5' }
+            : d.dailyStatus === 'Both FN & AN'
+              ? { color: '#0f3d5e', bg: '#e6eff6' }
+              : { color: '#b45309', bg: '#fffbeb' };
+          return {
+            date: `${fmtDateShort(d.date)} (${d.dayName})`,
+            fnTime: d.fn ? fmtTime12(d.fn.time) : '—',
+            fnPA: d.fn ? `${d.fn.P} / ${d.fn.A}` : '—',
+            fnPct: d.fn && d.fn.pct !== null ? { text: fmtPct(d.fn.pct), color: pctColor(d.fn.pct), font: 'B' } : '—',
+            anTime: d.an ? fmtTime12(d.an.time) : '—',
+            anPA: d.an ? `${d.an.P} / ${d.an.A}` : '—',
+            anPct: d.an && d.an.pct !== null ? { text: fmtPct(d.an.pct), color: pctColor(d.an.pct), font: 'B' } : '—',
+            dayPA: `${d.dayP} / ${d.dayA}`,
+            dayPct: { text: fmtPct(d.dayPct), color: pctColor(d.dayPct), font: 'B' },
+            status: { text: d.dailyStatus, color: dsColors.color, bg: dsColors.bg, font: 'B' },
+            fnAbs: d.fn ? (d.fn.absentees.length ? d.fn.absentees.join(', ') : 'None (0)') : 'Not recorded',
+            anAbs: d.an ? (d.an.absentees.length ? d.an.absentees.join(', ') : 'None (0)') : 'Not recorded'
+          };
+        });
+
+        dailyTableRows.push({
+          _bg: accentSoft,
+          _bold: true,
+          date: 'TOTAL / AVG',
+          fnTime: `${t.fnSessions} sess`,
+          fnPA: `${t.fnP} / ${t.fnA}`,
+          fnPct: { text: fmtPct(t.fnPct), color: pctColor(t.fnPct), font: 'B' },
+          anTime: `${t.anSessions} sess`,
+          anPA: `${t.anP} / ${t.anA}`,
+          anPct: { text: fmtPct(t.anPct), color: pctColor(t.anPct), font: 'B' },
+          dayPA: `${t.overallP} / ${t.overallA}`,
+          dayPct: { text: fmtPct(t.overallPct), color: pctColor(t.overallPct), font: 'B' },
+          status: `${t.totalDays} days`,
+          fnAbs: `Total absent marks: ${t.fnA}`,
+          anAbs: `Total absent marks: ${t.anA}`
+        });
+
+        doc.drawTable(dailyCols, dailyTableRows, { fontSize: 6.4, headFontSize: 6.5, padX: 3, padY: 3, lineH: 8.2, headColor: accent, onPageBreakHeader: contHeader });
+        doc.moveY(12);
+      }
+
+      // Section B: Absentee Status Summary
+      doc.ensureSpace(44, contHeader);
+      doc.text(`B. Absentee Status Summary — ${sm.name} (${sm.absenteeRows.length} student${sm.absenteeRows.length === 1 ? '' : 's'} with absences)`, ML, doc.getY() - 8, 8.8, { font: 'B', color: '#b91c1c' });
+      doc.moveY(13);
+
+      if (sm.absenteeRows.length === 0) {
+        doc.rectBox(ML, doc.getY(), CW, 22, '#ecfdf5', '#a7f3d0', 0.5);
+        doc.text(t.overallTotal > 0 ? 'All students have 100% FN & AN attendance during this period.' : 'No attendance records in this period yet.', ML + 10, doc.getY() - 14, 7.6, { font: 'B', color: '#047857' });
+        doc.moveY(30);
+      } else {
+        const absCols = [
+          { key: 'roll', label: 'Roll No', w: 54, bold: true },
+          { key: 'fnPT', label: 'FN P/T', w: 46, align: 'center' },
+          { key: 'fnPct', label: 'FN %', w: 44, align: 'center' },
+          { key: 'anPT', label: 'AN P/T', w: 46, align: 'center' },
+          { key: 'anPct', label: 'AN %', w: 44, align: 'center' },
+          { key: 'totAbs', label: 'Total Abs', w: 48, align: 'center', bold: true },
+          { key: 'pct', label: 'Overall %', w: 50, align: 'center', bold: true },
+          { key: 'status', label: 'Status', w: 62, align: 'center' },
+          { key: 'dates', label: 'Absent Dates & Sessions (FN / AN)', w: CW - 394 }
+        ];
+        const absRows = sm.absenteeRows.map((r) => {
+          const sc = statusColors(r.statusKey);
+          return {
+            roll: r.roll,
+            fnPT: `${r.fnP}/${r.fnTotal}`,
+            fnPct: { text: fmtPct(r.fnPct), color: pctColor(r.fnPct), font: 'R' },
+            anPT: `${r.anP}/${r.anTotal}`,
+            anPct: { text: fmtPct(r.anPct), color: pctColor(r.anPct), font: 'R' },
+            totAbs: { text: String(r.totalA), color: '#b91c1c', font: 'B' },
+            pct: { text: fmtPct(r.pct), color: pctColor(r.pct), font: 'B' },
+            status: { text: r.status, color: sc.color, bg: sc.bg, font: 'B' },
+            dates: r.absentText
+          };
+        });
+        doc.drawTable(absCols, absRows, { fontSize: 6.4, headFontSize: 6.5, padX: 3.5, padY: 2.0, minRowH: 12.2, lineH: 7.8, headColor: '#991b1b', onPageBreakHeader: contHeader });
+        doc.moveY(12);
+      }
+
+      // Section C: Complete Student-wise FN & AN Summary
+      doc.ensureSpace(44, contHeader);
+      doc.text(`C. Complete Student-wise FN & AN Attendance Status — ${sm.name} (${sm.totalStudents} students)`, ML, doc.getY() - 8, 8.8, { font: 'B', color: accent });
+      doc.moveY(13);
+
+      const stuCols = [
+        { key: 'roll', label: 'Roll No', w: 54, bold: true },
+        { key: 'fnPT', label: 'FN (P/T)', w: 48, align: 'center' },
+        { key: 'fnPct', label: 'FN %', w: 44, align: 'center' },
+        { key: 'anPT', label: 'AN (P/T)', w: 48, align: 'center' },
+        { key: 'anPct', label: 'AN %', w: 44, align: 'center' },
+        { key: 'totPA', label: 'Total P/A', w: 54, align: 'center' },
+        { key: 'pct', label: 'Overall %', w: 50, align: 'center', bold: true },
+        { key: 'status', label: 'Status', w: 62, align: 'center' },
+        { key: 'absentDates', label: 'Absent Dates & Sessions (FN / AN)', w: CW - 404 }
+      ];
+      const stuRows = sm.studentRows.map((r) => {
+        const sc = statusColors(r.statusKey);
+        return {
+          roll: r.roll,
+          fnPT: r.fnTotal ? `${r.fnP}/${r.fnTotal}` : '—',
+          fnPct: { text: fmtPct(r.fnPct), color: pctColor(r.fnPct), font: 'R' },
+          anPT: r.anTotal ? `${r.anP}/${r.anTotal}` : '—',
+          anPct: { text: fmtPct(r.anPct), color: pctColor(r.anPct), font: 'R' },
+          totPA: r.total ? `${r.totalP} / ${r.totalA}` : '—',
+          pct: { text: fmtPct(r.pct), color: pctColor(r.pct), font: 'B' },
+          status: { text: r.status, color: sc.color, bg: sc.bg, font: 'B' },
+          absentDates: r.absentText
+        };
+      });
+      doc.drawTable(stuCols, stuRows, { fontSize: 6.3, headFontSize: 6.5, padX: 3.5, padY: 1.9, minRowH: 11.8, lineH: 7.6, headColor: accent, onPageBreakHeader: contHeader });
+    });
+
+    // Verification / Signature Footer Box
+    doc.ensureSpace(58);
+    doc.moveY(14);
+    const sigTop = doc.getY();
+    doc.rectBox(ML, sigTop, CW, 42, '#f8fafc', '#cbd5e1', 0.5);
+    doc.text('Status Legend:  Perfect = 100%  |  Good = >=' + threshold + '%  |  Low = 60% to <' + threshold + '%  |  Critical = <60%', ML + 10, sigTop - 15, 7.0, { font: 'B', color: '#334155' });
+    doc.text('Privacy Notice: Generated strictly using anonymized student roll numbers (no PII).', ML + 10, sigTop - 28, 6.8, { font: 'I', color: '#64748b' });
+    doc.line(ML + CW - 210, sigTop - 25, ML + CW - 20, sigTop - 25, '#475569', 0.6);
+    doc.text('Course Coordinator Signature & Date', ML + CW - 115, sigTop - 35, 6.8, { font: 'B', color: '#475569', align: 'center' });
+
+    return doc.finishAndBuild(`AFIH Course Coordinator Portal  |  FN & AN Daily Attendance Summary  |  ${periodLabel}  |  Generated: ${generatedAt}`);
+  }
+
+  function downloadAttendanceSummaryPdf(scopeInst = ui.institute) {
+    try {
+      const bytes = buildAttendanceSummaryPdfBytes(scopeInst);
+      const blob = new Blob([bytes], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const tag = scopeInst === 'ALL' ? 'Combined' : scopeInst;
+      const periodTag = ui.attSumMonth === 'CUSTOM'
+        ? `${getNormalizedSumRange().from}_to_${getNormalizedSumRange().to}`
+        : ui.attSumMonth;
+      const filename = `AFIH_Daily_Attendance_FN_AN_${tag}_${periodTag}_${dateStamp()}.pdf`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`PDF report downloaded: ${filename}`, 'success');
+    } catch (err) {
+      console.error('PDF generation failed:', err);
+      toast('Could not generate PDF report. Please check console for details.', 'error');
+    }
   }
 
   /* ---------------- View: PPT Topics (Presented / Not Presented Only) ---------------- */
@@ -1761,7 +3068,10 @@
             <button class="btn btn-outline" style="justify-content:space-between" data-action="export-matrix-csv"><span><strong>Attendance Matrix</strong> (P / A)</span><span>CSV ↓</span></button>
             <button class="btn btn-outline" style="justify-content:space-between" data-action="export-ppt-csv"><span><strong>PPT R1 &amp; R2 Presented Report</strong></span><span>CSV ↓</span></button>
             <button class="btn btn-outline" style="justify-content:space-between" data-action="export-project-csv"><span><strong>Project Work Report</strong></span><span>CSV ↓</span></button>
-            <button class="btn btn-primary" style="justify-content:space-between;margin-top:4px" data-action="print-page"><span><strong>Print / Save as PDF</strong></span><span>Print ⎙</span></button>
+            <button class="btn btn-outline" style="justify-content:space-between" data-action="export-fnan-summary-csv"><span><strong>Daily FN &amp; AN Summary</strong> (Institute-wise)</span><span>CSV ↓</span></button>
+            <button class="btn btn-primary" style="justify-content:space-between;margin-top:4px" data-action="download-att-pdf"><span><strong>Download FN &amp; AN Attendance PDF</strong> (Pct, Daily &amp; Absentees)</span><span>PDF ↓</span></button>
+            <button class="btn btn-outline" style="justify-content:space-between" data-action="goto-att-summary"><span><strong>Open Daily FN &amp; AN Summary View</strong></span><span>View →</span></button>
+            <button class="btn btn-outline" style="justify-content:space-between" data-action="print-page"><span><strong>Print Current Page</strong></span><span>Print ⎙</span></button>
           </div>
         </div>
 
@@ -2680,6 +3990,10 @@
         case 'export-matrix-csv': exportMatrixCsv(); break;
         case 'export-ppt-csv': exportPptCsv(); break;
         case 'export-project-csv': exportProjectCsv(); break;
+        case 'export-fnan-summary-csv': exportFnAnSummaryCsv(); break;
+        case 'download-att-pdf': downloadAttendanceSummaryPdf(ui.institute); break;
+        case 'download-inst-pdf': downloadAttendanceSummaryPdf(target.dataset.inst || ui.institute); break;
+        case 'goto-att-summary': ui.attSubtab = 'summary'; setView('attendance'); break;
         case 'export-json': exportJsonBackup(); break;
         case 'print-page': window.print(); break;
         case 'resync-excel-topics': {
@@ -2712,6 +4026,10 @@
       if (el.id === 'att-date-input') { ui.attDate = el.value || '2027-01-01'; ui.attCalMonth = ui.attDate.slice(0, 7); ui.attSessionId = null; render(); }
       else if (el.id === 'matrix-inst-select') { ui.attInstitute = el.value; render(); }
       else if (el.id === 'matrix-month-select') { ui.attMatrixMonth = el.value; render(); }
+      else if (el.id === 'att-sum-month') { ui.attSumMonth = el.value; render(); }
+      else if (el.id === 'att-sum-from') { ui.attSumFrom = el.value || '2027-01-01'; render(); }
+      else if (el.id === 'att-sum-to') { ui.attSumTo = el.value || '2027-03-31'; render(); }
+      else if (el.id === 'att-sum-student-filter') { ui.attSumStudentFilter = el.value; render(); }
       else if (el.id === 'ppt-status-filter') { ui.pptStatusFilter = el.value; render(); }
       else if (el.id === 'ppt-cat-filter') { ui.pptCategoryFilter = el.value; render(); }
       else if (el.id === 'proj-status-filter') { ui.projStatusFilter = el.value; render(); }

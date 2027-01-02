@@ -1514,3 +1514,114 @@ body.ws-mode-shl .dot-privacy { background: #a78bfa; }
     display: inline-grid;
   }
 }
+
+/* =========================================================
+   Daily FN & AN Summary View Styles
+   ========================================================= */
+.sum-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.sum-inst-card {
+  margin-bottom: 18px;
+}
+
+.sum-subheading {
+  margin: 14px 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sum-pct-good { color: var(--success) !important; }
+.sum-pct-low  { color: var(--warning) !important; }
+.sum-pct-crit { color: var(--danger) !important; }
+
+.sum-total-row td {
+  background: var(--primary-soft) !important;
+  border-top: 2px solid var(--border-strong);
+  font-weight: 600;
+}
+
+.sum-abs-cell {
+  max-width: 220px;
+  white-space: normal !important;
+  line-height: 1.5;
+}
+
+.sum-abs-pill {
+  display: inline-block;
+  margin: 2px 3px 2px 0;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: inherit;
+  border-radius: 5px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.sum-abs-pill:hover {
+  background: var(--danger);
+  color: #fff;
+  border-color: var(--danger);
+}
+
+.sum-dates-cell {
+  max-width: 300px;
+  white-space: normal !important;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.sum-empty-inline {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--success-soft);
+  border: 1px solid var(--success-border);
+  color: var(--success);
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 16px;
+}
+
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
+.bar-danger {
+  background: var(--danger) !important;
+}
+
+@media print {
+  .sum-kpi-grid {
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+  }
+  .sum-inst-card {
+    break-inside: auto !important;
+    page-break-before: auto;
+  }
+  .sum-inst-card + .sum-inst-card {
+    page-break-before: always;
+  }
+  .sum-abs-pill {
+    border: 1px solid #dc2626;
+    padding: 1px 4px;
+    font-size: 9px;
+  }
+  .table-wrap {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+}
